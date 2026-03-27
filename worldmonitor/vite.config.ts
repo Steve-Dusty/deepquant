@@ -194,6 +194,7 @@ function sebufApiPlugin(): Plugin {
       tradeServerMod, tradeHandlerMod,
       supplyChainServerMod, supplyChainHandlerMod,
       naturalServerMod, naturalHandlerMod,
+      forecastServerMod, forecastHandlerMod,
     ] = await Promise.all([
         import('./server/router'),
         import('./server/cors'),
@@ -242,6 +243,8 @@ function sebufApiPlugin(): Plugin {
         import('./server/worldmonitor/supply-chain/v1/handler'),
         import('./src/generated/server/worldmonitor/natural/v1/service_server'),
         import('./server/worldmonitor/natural/v1/handler'),
+        import('./src/generated/server/worldmonitor/forecast/v1/service_server'),
+        import('./server/worldmonitor/forecast/v1/handler'),
       ]);
 
     const serverOptions = { onError: errorMod.mapErrorToResponse };
@@ -268,6 +271,7 @@ function sebufApiPlugin(): Plugin {
       ...tradeServerMod.createTradeServiceRoutes(tradeHandlerMod.tradeHandler, serverOptions),
       ...supplyChainServerMod.createSupplyChainServiceRoutes(supplyChainHandlerMod.supplyChainHandler, serverOptions),
       ...naturalServerMod.createNaturalServiceRoutes(naturalHandlerMod.naturalHandler, serverOptions),
+      ...forecastServerMod.createForecastServiceRoutes(forecastHandlerMod.forecastHandler, serverOptions),
     ];
     cachedCorsMod = corsMod;
     return routerMod.createRouter(allRoutes);
@@ -614,6 +618,24 @@ export default defineConfig(({ mode }) => {
       __APP_VERSION__: JSON.stringify(pkg.version),
     },
     plugins: [
+      // DeepQuant agent state bridge
+      {
+        name: 'deepquant-state',
+        configureServer(server) {
+          server.middlewares.use('/api/deepquant-state', async (_req: any, res: any) => {
+            const { readFileSync } = await import('fs');
+            const { resolve } = await import('path');
+            const statePath = resolve(__dirname, '..', 'agent_workspace', 'deepquant_state.json');
+            res.setHeader('Content-Type', 'application/json');
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            try {
+              res.end(readFileSync(statePath, 'utf-8'));
+            } catch {
+              res.end('{"cycle":0,"currentLayer":0,"capital":0,"totalPnl":0,"events":[],"positions":[],"trades":[],"tickers":[],"graph":{"nodes":[],"edges":[]},"activeAgents":[],"goal":"","layerName":""}');
+            }
+          });
+        },
+      },
       htmlVariantPlugin(activeMeta, activeVariant, isDesktopBuild),
       polymarketPlugin(),
       rssProxyPlugin(),
@@ -786,6 +808,7 @@ export default defineConfig(({ mode }) => {
           main: resolve(__dirname, 'index.html'),
           settings: resolve(__dirname, 'settings.html'),
           liveChannels: resolve(__dirname, 'live-channels.html'),
+          deepquant: resolve(__dirname, 'deepquant.html'),
         },
         output: {
           manualChunks(id) {

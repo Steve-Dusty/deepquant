@@ -43,6 +43,111 @@ from deepquant.prompts import (
     PORTFOLIO_MONITOR_PROMPT,
 )
 
+# ─── Dashboard State Bridge ──────────────────────────────────────────────
+_STATE_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "agent_workspace", "deepquant_state.json")
+_events_log: list[dict] = []
+
+def _log_event(agent: str, event_type: str, content: str) -> None:
+    _events_log.append({
+        "timestamp": datetime.now().isoformat(),
+        "type": event_type,
+        "agent": agent,
+        "content": content,
+    })
+    if len(_events_log) > 100:
+        _events_log.pop(0)
+
+def _write_dashboard_state(
+    portfolio: "Portfolio",
+    current_phase: str = "",
+    phase_num: int = 0,
+    goal: str = "",
+) -> None:
+    """Write state JSON for the WorldMonitor dashboard."""
+    NODES = [
+        {"id": "MarketScanner", "group": "scan", "layer": 1, "active": False, "done": False},
+        {"id": "YES-Advocate", "group": "analysis", "layer": 2, "active": False, "done": False},
+        {"id": "NO-Advocate", "group": "analysis", "layer": 3, "active": False, "done": False},
+        {"id": "Research-Analyst", "group": "analysis", "layer": 4, "active": False, "done": False},
+        {"id": "Sentiment-Analyst", "group": "analysis", "layer": 5, "active": False, "done": False},
+        {"id": "Chief-Judge", "group": "synthesis", "layer": 6, "active": False, "done": False},
+        {"id": "Risk-Manager", "group": "risk", "layer": 7, "active": False, "done": False},
+        {"id": "Portfolio-Monitor", "group": "execution", "layer": 8, "active": False, "done": False},
+    ]
+    EDGES = [
+        {"source": "MarketScanner", "target": "YES-Advocate", "active": False},
+        {"source": "MarketScanner", "target": "NO-Advocate", "active": False},
+        {"source": "MarketScanner", "target": "Research-Analyst", "active": False},
+        {"source": "MarketScanner", "target": "Sentiment-Analyst", "active": False},
+        {"source": "YES-Advocate", "target": "Chief-Judge", "active": False},
+        {"source": "NO-Advocate", "target": "Chief-Judge", "active": False},
+        {"source": "Research-Analyst", "target": "Chief-Judge", "active": False},
+        {"source": "Sentiment-Analyst", "target": "Chief-Judge", "active": False},
+        {"source": "Chief-Judge", "target": "Risk-Manager", "active": False},
+        {"source": "Risk-Manager", "target": "Portfolio-Monitor", "active": False},
+    ]
+    PHASE_MAP = {
+        "discovery": 1, "debate": 3, "judgment": 6, "risk": 7, "monitor": 8, "idle": 0,
+    }
+    PHASE_NAMES = {
+        0: "Idle", 1: "Market Discovery", 3: "YES/NO Debate",
+        6: "Judgment", 7: "Risk Check", 8: "Monitoring",
+    }
+    layer = PHASE_MAP.get(current_phase, phase_num)
+    for n in NODES:
+        n["active"] = n["layer"] == layer
+        n["done"] = n["layer"] < layer if layer > 0 else False
+    for e in EDGES:
+        src_layer = next((n["layer"] for n in NODES if n["id"] == e["source"]), 0)
+        e["active"] = src_layer <= layer and layer > 0
+
+    positions = []
+    for p in portfolio.positions:
+        positions.append({
+            "ticker": p.get("market", "?")[:40],
+            "side": p.get("side", "?"),
+            "entryPrice": p.get("entry_price", 0),
+            "currentPrice": p.get("entry_price", 0),
+            "quantity": p.get("contracts", 0),
+            "pnl": 0,
+            "score": p.get("our_probability", 0),
+            "thesis": p.get("market", ""),
+        })
+
+    trades = []
+    for t in portfolio.trades[-20:]:
+        trades.append({
+            "timestamp": t.get("timestamp", ""),
+            "ticker": t.get("market", "?")[:40],
+            "action": f"BUY {t.get('side', '?')}",
+            "price": t.get("entry_price", 0),
+            "quantity": t.get("contracts", 0),
+        })
+
+    state = {
+        "timestamp": time.time(),
+        "cycle": portfolio.cycle,
+        "currentLayer": layer,
+        "layerName": PHASE_NAMES.get(layer, current_phase),
+        "capital": portfolio.capital,
+        "initialCapital": portfolio.starting_capital,
+        "totalPnl": portfolio.capital - portfolio.starting_capital,
+        "goal": goal,
+        "riskTolerance": "",
+        "tickers": [p.get("market", "")[:30] for p in portfolio.positions[-5:]],
+        "positions": positions,
+        "trades": trades,
+        "events": _events_log[-50:],
+        "graph": {"nodes": NODES, "edges": EDGES},
+        "activeAgents": [n["id"] for n in NODES if n["active"]],
+    }
+    try:
+        os.makedirs(os.path.dirname(_STATE_PATH), exist_ok=True)
+        with open(_STATE_PATH, "w") as f:
+            json.dump(state, f, default=str)
+    except Exception:
+        pass
+
 # ─── Config ───────────────────────────────────────────────────────────────────
 MODEL = os.environ.get("DEEPQUANT_MODEL", "gpt-4.1-nano")
 console = Console()
@@ -446,6 +551,8 @@ def main():
     while True:
         try:
             portfolio.cycle += 1
+            _log_event("Engine", "cycle_start", f"Starting cycle {portfolio.cycle}")
+            _write_dashboard_state(portfolio, "idle", 0, goal)
             console.print(Panel(
                 f"[bold white]═══ TRADING CYCLE {portfolio.cycle} ═══[/bold white]\n"
                 f"[dim]{datetime.now().strftime('%H:%M:%S')} | "
@@ -456,8 +563,11 @@ def main():
             ))
 
             # ── Phase 1: Market Discovery (MixtureOfAgents) ──
+            _log_event("MarketScanner", "agent_start", "Scanning prediction markets")
+            _write_dashboard_state(portfolio, "discovery", 1, goal)
             scanner_result = run_market_discovery(goal, sectors)
             markets = parse_markets(scanner_result)
+            _log_event("MarketScanner", "agent_done", f"Found {len(markets)} markets")
 
             if not markets:
                 console.print("[yellow]No tradeable markets found. Rescanning...[/yellow]")
@@ -481,14 +591,29 @@ def main():
                 price = market["market_yes_price"]
 
                 # GroupChat debate
+                _log_event("YES-Advocate", "agent_start", f"Debating: {q[:50]}")
+                _log_event("NO-Advocate", "agent_start", f"Debating: {q[:50]}")
+                _log_event("Research-Analyst", "agent_start", f"Researching: {q[:50]}")
+                _log_event("Sentiment-Analyst", "agent_start", f"Sentiment: {q[:50]}")
+                _write_dashboard_state(portfolio, "debate", 3, goal)
                 debate_result = run_yes_no_debate(q, price)
+                _log_event("YES-Advocate", "agent_done", "Debate complete")
+                _log_event("NO-Advocate", "agent_done", "Debate complete")
 
                 # Sequential judgment
+                _log_event("Chief-Judge", "agent_start", f"Judging: {q[:50]}")
+                _write_dashboard_state(portfolio, "judgment", 6, goal)
                 judgment = run_judgment(q, price, str(debate_result))
+                _log_event("Chief-Judge", "agent_done", "Verdict delivered")
+                _log_event("Risk-Manager", "agent_start", "Reviewing trade")
+                _write_dashboard_state(portfolio, "risk", 7, goal)
 
                 # Parse and execute trade
                 decision = parse_trade_decision(str(judgment))
+                _log_event("Risk-Manager", "agent_done", f"Decision: {'TRADE' if decision else 'NO TRADE'}")
+                _write_dashboard_state(portfolio, "risk", 7, goal)
                 if decision:
+                    _log_event("TradeExecutor", "trade_executed", f"BUY {decision['side']} on {q[:40]}")
                     pos = portfolio.execute_trade(
                         market=q,
                         side=decision["side"],
@@ -512,10 +637,17 @@ def main():
 
             # ── Portfolio Summary ──
             show_portfolio_table(portfolio)
+            _write_dashboard_state(portfolio, "monitor", 8, goal)
 
             # ── Phase 4: Portfolio Monitoring (HierarchicalSwarm) ──
             if portfolio.positions:
+                _log_event("Portfolio-Monitor", "agent_start", f"Monitoring {len(portfolio.positions)} positions")
+                _write_dashboard_state(portfolio, "monitor", 8, goal)
                 run_portfolio_monitor(portfolio)
+                _log_event("Portfolio-Monitor", "agent_done", "Portfolio review complete")
+
+            _log_event("Engine", "cycle_complete", f"Cycle {portfolio.cycle} done — {len(portfolio.trades)} total trades")
+            _write_dashboard_state(portfolio, "idle", 0, goal)
 
             # ── Brief pause, then next cycle ──
             console.print(Panel(

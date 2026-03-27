@@ -51,6 +51,9 @@ from deepquant.agents import (
     run_execution_planning,
     run_monitor_positions,
 )
+import deepquant.worldmonitor as wm
+import deepquant.kalshi as kalshi
+from deepquant.state_writer import write_state
 
 logger = logging.getLogger("deepquant.engine")
 
@@ -201,8 +204,12 @@ class DeepQuantEngine:
         strategy_result: str = ""
         execution_result: str = ""
 
+        # Write state for WorldMonitor dashboard at start of cycle
+        write_state(self.portfolio, 0, self.current_tickers)
+
         # ---- Layer 1: Goal Decomposition --------------------------------
         self.current_layer = 1
+        write_state(self.portfolio, self.current_layer, self.current_tickers)
         self.emit("agent_start", "GoalDecomposer", "Decomposing trading goal into research tasks")
         try:
             goal_ctx = (
@@ -237,12 +244,17 @@ class DeepQuantEngine:
 
         # ---- Layer 2: Market Scanning -----------------------------------
         self.current_layer = 2
-        self.emit("agent_start", "MarketScanner", "Scanning markets for opportunities")
+        self.emit("agent_start", "MarketScanner", "Scanning markets (WorldMonitor + Kalshi)")
         try:
+            # Inject REAL data from WorldMonitor + Kalshi
+            live_markets = wm.context_market_scan(self.portfolio.goal, self.portfolio.sectors)
+            kalshi_ctx = kalshi.context_kalshi_markets(20)
             scan_ctx = (
                 f"Goal: {self.portfolio.goal}\n"
                 f"Sectors: {', '.join(self.portfolio.sectors) if self.portfolio.sectors else 'any'}\n"
-                f"Risk tolerance: {self.portfolio.risk_tolerance}"
+                f"Risk tolerance: {self.portfolio.risk_tolerance}\n\n"
+                f"--- LIVE DATA FROM WORLDMONITOR ---\n{live_markets}\n\n"
+                f"--- LIVE DATA FROM KALSHI ---\n{kalshi_ctx}"
             )
             sectors_str = ", ".join(self.portfolio.sectors) if self.portfolio.sectors else "broad market"
             raw = run_market_scan(self.pool, scan_ctx, sectors_str)
@@ -267,10 +279,12 @@ class DeepQuantEngine:
 
         # ---- Layer 3: Technical Analysis (per ticker) -------------------
         self.current_layer = 3
+        live_prices = wm.context_technical(self.current_tickers)
         for tkr in self.current_tickers:
-            self.emit("agent_start", "TechnicalAnalyst", f"Running technical analysis on {tkr}")
+            self.emit("agent_start", "TechnicalAnalyst", f"Technical analysis on {tkr} (live prices)")
             try:
                 prior = self._collect_findings_summary(tkr)
+                prior = f"{prior}\n\n--- LIVE PRICE DATA ---\n{live_prices}"
                 raw = run_technical_analysis(self.pool, tkr, prior)
                 parsed = self._safe_json_parse(raw)
                 score = parsed.get("technical_score", 0) if isinstance(parsed, dict) else 0
@@ -282,10 +296,12 @@ class DeepQuantEngine:
 
         # ---- Layer 4: Sentiment Analysis (per ticker) -------------------
         self.current_layer = 4
+        live_sentiment = wm.context_sentiment(self.current_tickers)
         for tkr in self.current_tickers:
-            self.emit("agent_start", "SentimentAnalyst", f"Analyzing sentiment for {tkr}")
+            self.emit("agent_start", "SentimentAnalyst", f"Sentiment for {tkr} (live news)")
             try:
                 prior = self._collect_findings_summary(tkr)
+                prior = f"{prior}\n\n--- LIVE NEWS & SENTIMENT ---\n{live_sentiment}"
                 raw = run_sentiment_analysis(self.pool, tkr, prior)
                 parsed = self._safe_json_parse(raw)
                 score = parsed.get("sentiment_score", 0) if isinstance(parsed, dict) else 0
@@ -297,10 +313,12 @@ class DeepQuantEngine:
 
         # ---- Layer 5: Fundamental Analysis (per ticker) -----------------
         self.current_layer = 5
+        live_fundamentals = wm.context_fundamental(self.current_tickers)
         for tkr in self.current_tickers:
-            self.emit("agent_start", "FundamentalAnalyst", f"Running fundamental analysis on {tkr}")
+            self.emit("agent_start", "FundamentalAnalyst", f"Fundamentals for {tkr} (live data)")
             try:
                 prior = self._collect_findings_summary(tkr)
+                prior = f"{prior}\n\n--- LIVE FUNDAMENTAL DATA ---\n{live_fundamentals}"
                 raw = run_fundamental_analysis(self.pool, tkr, prior)
                 parsed = self._safe_json_parse(raw)
                 score = parsed.get("fundamental_score", 0) if isinstance(parsed, dict) else 0
@@ -312,14 +330,16 @@ class DeepQuantEngine:
 
         # ---- Layer 6: Macro Analysis (global, not per ticker) -----------
         self.current_layer = 6
-        self.emit("agent_start", "MacroAnalyst", "Analyzing macroeconomic environment")
+        self.emit("agent_start", "MacroAnalyst", "Macro analysis (live signals)")
         try:
+            live_macro = wm.context_macro()
             sectors_str = ", ".join(self.portfolio.sectors) if self.portfolio.sectors else "broad market"
             macro_ctx = (
                 f"Sectors: {sectors_str}\n"
                 f"Goal: {self.portfolio.goal}\n"
                 f"Risk tolerance: {self.portfolio.risk_tolerance}\n"
-                f"Current tickers: {', '.join(self.current_tickers)}"
+                f"Current tickers: {', '.join(self.current_tickers)}\n\n"
+                f"--- LIVE MACRO DATA FROM WORLDMONITOR ---\n{live_macro}"
             )
             raw = run_macro_analysis(self.pool, macro_ctx)
             parsed = self._safe_json_parse(raw)
@@ -352,14 +372,13 @@ class DeepQuantEngine:
 
         # ---- Layer 8: Risk Assessment -----------------------------------
         self.current_layer = 8
-        self.emit("agent_start", "RiskManager", "Assessing portfolio risk")
+        self.emit("agent_start", "RiskManager", "Risk assessment (live risk data)")
         try:
+            live_risk = wm.context_risk()
             port_summary = json.dumps(self.portfolio.get_portfolio_summary(), default=str)
-            risk_ctx = (
-                f"Portfolio summary:\n{port_summary}\n\n"
-                f"All analysis so far:\n{chr(10).join(all_findings_text[-4:])}"
-            )
-            raw = run_risk_assessment(self.pool, port_summary, chr(10).join(all_findings_text[-4:]))
+            analysis_ctx = chr(10).join(all_findings_text[-4:])
+            analysis_ctx = f"{analysis_ctx}\n\n--- LIVE RISK DATA FROM WORLDMONITOR ---\n{live_risk}"
+            raw = run_risk_assessment(self.pool, port_summary, analysis_ctx)
             all_findings_text.append(f"[Risk Assessment]\n{raw}")
             self.emit("agent_done", "RiskManager", "Risk assessment complete")
         except Exception:
@@ -398,13 +417,15 @@ class DeepQuantEngine:
 
         # ---- Layer 11: Execution Planning --------------------------------
         self.current_layer = 11
-        self.emit("agent_start", "ExecutionPlanner", "Planning trade execution")
+        self.emit("agent_start", "ExecutionPlanner", "Execution planning (live prices)")
         try:
+            live_exec = wm.context_execution(self.current_tickers)
             exec_ctx = (
                 f"Strategy:\n{strategy_result}\n\n"
                 f"Available capital: ${self.portfolio.capital:,.2f}\n"
                 f"Risk tolerance: {self.portfolio.risk_tolerance}\n"
-                f"Existing positions: {list(self.portfolio.positions.keys())}"
+                f"Existing positions: {list(self.portfolio.positions.keys())}\n\n"
+                f"--- LIVE PRICES FOR EXECUTION ---\n{live_exec}"
             )
             raw = run_execution_planning(self.pool, strategy_result or exec_ctx, self.portfolio.capital)
             execution_result = raw
@@ -457,6 +478,7 @@ class DeepQuantEngine:
 
         # ---- Cycle complete ---------------------------------------------
         self.current_layer = 0
+        write_state(self.portfolio, 0, self.current_tickers)
         self.emit(
             "cycle_complete",
             "Engine",

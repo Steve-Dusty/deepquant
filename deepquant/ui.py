@@ -820,10 +820,10 @@ class TerminalUI:
 # Welcome & Onboarding Screens
 # ─────────────────────────────────────────────────────────────────────────────
 
-def show_welcome() -> None:
+def show_welcome(user_name: str | None = None) -> None:
     """
     Display the gorgeous ASCII art welcome banner for Deep Quant.
-    Cyan/blue themed with tagline.
+    Cyan/blue themed with tagline. Optionally personalized.
     """
     console = Console()
     console.clear()
@@ -859,6 +859,8 @@ def show_welcome() -> None:
     info_grid.add_column(justify="right", style="dim cyan")
     info_grid.add_column(justify="left", style="dim white")
 
+    if user_name:
+        info_grid.add_row("Trader", f"[bold bright_white]{user_name}[/bold bright_white]")
     info_grid.add_row("Version", "0.1.0-alpha")
     info_grid.add_row("Engine", "Multi-Agent Swarm + Claude")
     info_grid.add_row("Pipeline", f"{len(PIPELINE_LAYERS)}-layer deep research")
@@ -871,18 +873,37 @@ def show_welcome() -> None:
         Align.center(Text("\n")),
     )
 
+    subtitle = f"[dim cyan] Welcome back, {user_name} [/dim cyan]" if user_name else "[dim cyan] press any key to continue [/dim cyan]"
+
     panel = Panel(
         content,
         box=box.DOUBLE,
         border_style="cyan",
         padding=(1, 4),
         title="[bold bright_white on blue]  DEEP QUANT  [/]",
-        subtitle="[dim cyan] press any key to continue [/dim cyan]",
+        subtitle=subtitle,
     )
 
     console.print("")
     console.print(Align.center(panel, width=72))
     console.print("")
+
+
+def show_menu() -> str:
+    """Show the main menu and return the user's choice."""
+    console = Console()
+    console.print(Panel(
+        "  [bold cyan][1][/bold cyan] Start Trading\n"
+        "  [bold cyan][2][/bold cyan] Leaderboard\n"
+        "  [bold cyan][3][/bold cyan] My Stats\n"
+        "  [bold cyan][4][/bold cyan] Logout\n",
+        title="[bold bright_white] MENU [/]",
+        border_style="cyan",
+        box=box.ROUNDED,
+        padding=(1, 2),
+    ))
+    choice = console.input("[bold cyan]>[/bold cyan] ").strip()
+    return {"1": "trade", "2": "leaderboard", "3": "stats", "4": "logout"}.get(choice, "trade")
 
 
 def show_onboarding_result(

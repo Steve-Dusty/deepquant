@@ -118,6 +118,9 @@ class Portfolio:
         self.cycle_count: int = 0
         self.start_time: datetime = datetime.utcnow()
 
+        # Callbacks
+        self.on_trade_callback = None
+
         # Thread safety
         self._lock = threading.Lock()
 
@@ -254,6 +257,13 @@ class Portfolio:
             content=f"{action.upper()} {quantity} {ticker} @ {price:.2f}",
             data={"ticker": ticker, "action": action, "price": price, "quantity": quantity},
         )
+
+        if self.on_trade_callback:
+            try:
+                self.on_trade_callback(trade)
+            except Exception:
+                pass  # never crash the engine over a callback
+
         return trade
 
     # ------------------------------------------------------------------
