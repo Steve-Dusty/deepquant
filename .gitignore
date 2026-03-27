@@ -1,0 +1,57 @@
+# ─── Secrets & Environment ────────────────────────────────────────────────────
+.env
+.env.*
+.env.local
+.env.production
+!.env.example
+
+# ─── Python ──────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+dist/
+build/
+*.whl
+.venv/
+venv/
+.Python
+
+# ─── Node / JavaScript ──────────────────────────────────────────────────────
+node_modules/
+dist/
+.next/
+.nuxt/
+.output/
+*.tsbuildinfo
+.turbo/
+
+# ─── Rust / Tauri ────────────────────────────────────────────────────────────
+target/
+.cargo/config.local.toml
+
+# ─── IDE & Editor ────────────────────────────────────────────────────────────
+.claude/
+.cursor/
+.windsurf/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ─── Build & Output ─────────────────────────────────────────────────────────
+agent_workspace/
+outputs/
+logs/
+*.log
+
+# ─── OS ──────────────────────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes

@@ -1,0 +1,567 @@
+"""
+Deep Quant — Autonomous Prediction Market Trading Swarm
+========================================================
+Uses Swarms multi-agent architectures: GroupChat debates, HierarchicalSwarm
+delegation, MixtureOfAgents analysis, SequentialWorkflow pipelines.
+
+Agents talk to each other in natural language. You see everything.
+It never stops trading.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+
+from dotenv import load_dotenv
+from loguru import logger as loguru_logger
+from rich.console import Console
+from rich.panel import Panel
+from rich.text import Text
+from rich import box
+from rich.align import Align
+from rich.table import Table
+
+from swarms import Agent
+from swarms.structs.groupchat import GroupChat
+from swarms.structs.mixture_of_agents import MixtureOfAgents
+from swarms import SequentialWorkflow
+from swarms.structs.hiearchical_swarm import HierarchicalSwarm
+from swarms import AgentRearrange
+
+from deepquant.prompts import (
+    ONBOARDING_PROMPT,
+    MARKET_SCANNER_PROMPT,
+    YES_ADVOCATE_PROMPT,
+    NO_ADVOCATE_PROMPT,
+    RESEARCH_ANALYST_PROMPT,
+    SENTIMENT_ANALYST_PROMPT,
+    JUDGE_PROMPT,
+    RISK_MANAGER_PROMPT,
+    PORTFOLIO_MONITOR_PROMPT,
+)
+
+# ─── Config ───────────────────────────────────────────────────────────────────
+MODEL = os.environ.get("DEEPQUANT_MODEL", "gpt-4.1-nano")
+console = Console()
+
+BANNER = r"""
+ ____                    ___                    _
+|  _ \  ___  ___ _ __   / _ \ _   _  __ _ _ __ | |_
+| | | |/ _ \/ _ \ '_ \ | | | | | | |/ _` | '_ \| __|
+| |_| |  __/  __/ |_) || |_| | |_| | (_| | | | | |_
+|____/ \___|\___| .__/  \__\_\\__,_|\__,_|_| |_|\__|
+                |_|
+"""
+
+
+def _suppress_noise():
+    """Silence swarms' verbose logging so agent Rich panels shine through."""
+    loguru_logger.disable("swarms")
+    for name in ["swarms", "litellm", "httpx", "openai", "httpcore", "urllib3"]:
+        import logging
+        logging.getLogger(name).setLevel(logging.CRITICAL)
+
+
+# ─── Agent Factory ────────────────────────────────────────────────────────────
+
+def make_agent(name: str, prompt: str, model: str = None, **kwargs) -> Agent:
+    """Create a swarms Agent with visible Rich output."""
+    defaults = dict(
+        agent_name=name,
+        system_prompt=prompt + f"\n\nCurrent date: {datetime.now().strftime('%B %d, %Y %H:%M')}",
+        model_name=model or MODEL,
+        max_loops=1,
+        streaming_on=True,     # Token-by-token Rich Live panels
+        print_on=True,         # Show Rich panel for every response
+        verbose=True,          # Extra logging between panels
+        dynamic_temperature_enabled=True,
+        max_tokens=2048,
+    )
+    defaults.update(kwargs)
+    return Agent(**defaults)
+
+
+# ─── Portfolio Tracker (simple, in-memory) ────────────────────────────────────
+
+class Portfolio:
+    """Tracks positions, P&L, and trade history."""
+
+    def __init__(self, capital: float = 100_000):
+        self.starting_capital = capital
+        self.capital = capital
+        self.positions: list[dict] = []
+        self.trades: list[dict] = []
+        self.cycle = 0
+
+    def execute_trade(self, market: str, side: str, probability: float,
+                      market_price: float, edge: float, size_pct: float):
+        cost = self.capital * (size_pct / 100)
+        if cost > self.capital:
+            cost = self.capital * 0.05  # fallback to 5%
+        self.capital -= cost
+        position = {
+            "market": market,
+            "side": side,
+            "entry_price": market_price / 100,
+            "cost": cost,
+            "contracts": int(cost / (market_price / 100)) if market_price > 0 else 0,
+            "our_probability": probability,
+            "edge": edge,
+            "timestamp": datetime.now().isoformat(),
+        }
+        self.positions.append(position)
+        self.trades.append(position)
+        return position
+
+    def summary_str(self) -> str:
+        lines = [f"Capital: ${self.capital:,.2f} | Positions: {len(self.positions)} | Trades: {len(self.trades)}"]
+        for p in self.positions[-5:]:
+            lines.append(f"  {p['side'].upper()} {p['market'][:60]} @ {p['entry_price']:.0%} | ${p['cost']:,.0f}")
+        return "\n".join(lines)
+
+
+# ─── Swarm Architectures ─────────────────────────────────────────────────────
+
+def run_onboarding() -> dict:
+    """Conversational onboarding via a single agent with interactive mode."""
+    console.print(Panel(
+        Align.center(Text(BANNER, style="bold cyan")),
+        subtitle="[dim]Autonomous Prediction Market Trading Swarm • Powered by Swarms[/dim]",
+        border_style="cyan", box=box.DOUBLE, padding=(1, 2),
+    ))
+    console.print()
+    console.print("[bold cyan]Deep Quant[/bold cyan] will ask you a few questions to calibrate the swarm.\n")
+
+    onboarder = make_agent("Onboarding-Concierge", ONBOARDING_PROMPT, streaming_on=True)
+    # Interactive conversation loop
+    config = None
+    user_msg = "Hi, I want to start trading prediction markets. Help me set up."
+    for _ in range(5):
+        response = onboarder.run(user_msg)
+        # Try to extract JSON config from response
+        json_match = re.search(r'\{[^{}]*"ready"\s*:\s*true[^{}]*\}', response, re.DOTALL | re.IGNORECASE)
+        if json_match:
+            try:
+                config = json.loads(json_match.group())
+                break
+            except json.JSONDecodeError:
+                pass
+        # Get user input for next round
+        console.print()
+        user_msg = console.input("[bold cyan]You>[/bold cyan] ")
+        if not user_msg.strip():
+            user_msg = "Sounds good, let's go with moderate risk and $100k on crypto and economics."
+
+    if not config:
+        config = {"goal": "Trade prediction markets", "capital": 100000,
+                  "risk_tolerance": "moderate", "sectors": ["crypto", "economics"], "ready": True}
+    return config
+
+
+def run_market_discovery(goal: str, sectors: list[str]) -> str:
+    """
+    ARCHITECTURE: MixtureOfAgents
+    Multiple scanners search in parallel, aggregator picks the best markets.
+    """
+    console.print(Panel(
+        "[bold]PHASE 1: MARKET DISCOVERY[/bold]\n"
+        "[dim]Architecture: MixtureOfAgents — 3 parallel scanners + aggregator[/dim]",
+        border_style="magenta", box=box.HEAVY,
+    ))
+
+    scanner1 = make_agent("Scanner-Alpha", MARKET_SCANNER_PROMPT +
+        f"\nFocus on: {', '.join(sectors[:2]) if sectors else 'all categories'}. Goal: {goal}")
+    scanner2 = make_agent("Scanner-Beta", MARKET_SCANNER_PROMPT +
+        f"\nFocus on: economics, politics. Look for contrarian opportunities. Goal: {goal}")
+    scanner3 = make_agent("Scanner-Gamma", MARKET_SCANNER_PROMPT +
+        f"\nFocus on: crypto, tech, emerging trends. Goal: {goal}")
+
+    aggregator = make_agent("Market-Aggregator",
+        "You are the Market Aggregator. You receive market scans from 3 different scanners. "
+        "Pick the TOP 3 most tradeable markets with the highest edge potential. "
+        "Output them as a JSON array with fields: question, market_yes_price, category, rationale."
+        f"\n\nCurrent date: {datetime.now().strftime('%B %d, %Y')}")
+
+    moa = MixtureOfAgents(
+        agents=[scanner1, scanner2, scanner3],
+        aggregator_agent=aggregator,
+        layers=1,
+        output_type="final",
+    )
+
+    result = moa.run(
+        f"Scan prediction markets for the best trading opportunities.\n"
+        f"User goal: {goal}\nSectors: {', '.join(sectors) if sectors else 'all'}\n"
+        f"Find markets with mispriced probabilities where we have edge."
+    )
+    return result
+
+
+def run_yes_no_debate(market_question: str, market_price: int) -> str:
+    """
+    ARCHITECTURE: GroupChat
+    YES Advocate, NO Advocate, Research Analyst, and Sentiment Analyst
+    debate the market question in a group chat. 3 rounds.
+    """
+    console.print(Panel(
+        f"[bold]PHASE 2: YES/NO DEBATE[/bold]\n"
+        f"[dim]Architecture: GroupChat — 4 agents, 3 rounds of debate[/dim]\n\n"
+        f'[bold white]"{market_question}"[/bold white]\n'
+        f"[dim]Market price: YES @ {market_price}¢ | NO @ {100 - market_price}¢[/dim]",
+        border_style="yellow", box=box.HEAVY,
+    ))
+
+    yes_agent = make_agent("YES-Advocate", YES_ADVOCATE_PROMPT)
+    no_agent = make_agent("NO-Advocate", NO_ADVOCATE_PROMPT)
+    researcher = make_agent("Research-Analyst", RESEARCH_ANALYST_PROMPT)
+    sentiment = make_agent("Sentiment-Analyst", SENTIMENT_ANALYST_PROMPT)
+
+    debate = GroupChat(
+        name="Prediction-Market-Debate",
+        description=f"Debate: {market_question}",
+        agents=[researcher, yes_agent, no_agent, sentiment],
+        max_loops=3,
+        speaker_function="round-robin-speaker",
+    )
+
+    result = debate.run(
+        f"We are evaluating this prediction market:\n"
+        f'"{market_question}"\n'
+        f"Current market price: YES @ {market_price}¢ (implies {market_price}% probability)\n\n"
+        f"@Research-Analyst: Start with objective data and base rates.\n"
+        f"@YES-Advocate: Then make your strongest YES case.\n"
+        f"@NO-Advocate: Then tear it apart with your NO case.\n"
+        f"@Sentiment-Analyst: Provide sentiment analysis and contrarian signals."
+    )
+    return result
+
+
+def run_judgment(market_question: str, market_price: int, debate_result: str) -> str:
+    """
+    ARCHITECTURE: SequentialWorkflow
+    Judge analyzes the debate → Risk Manager approves/rejects.
+    """
+    console.print(Panel(
+        "[bold]PHASE 3: JUDGMENT & RISK[/bold]\n"
+        "[dim]Architecture: SequentialWorkflow — Judge → Risk Manager[/dim]",
+        border_style="green", box=box.HEAVY,
+    ))
+
+    judge = make_agent("Chief-Judge", JUDGE_PROMPT)
+    risk_mgr = make_agent("Risk-Manager", RISK_MANAGER_PROMPT)
+
+    workflow = SequentialWorkflow(
+        name="judgment-pipeline",
+        agents=[judge, risk_mgr],
+        max_loops=1,
+    )
+
+    result = workflow.run(
+        f"MARKET: {market_question}\n"
+        f"MARKET PRICE: YES @ {market_price}¢\n\n"
+        f"DEBATE TRANSCRIPT:\n{debate_result[:3000]}\n\n"
+        f"Judge: Analyze the debate and produce your verdict.\n"
+        f"Risk Manager: Review the Judge's trade recommendation and approve or reject."
+    )
+    return result
+
+
+def run_portfolio_monitor(portfolio: Portfolio) -> str:
+    """
+    ARCHITECTURE: HierarchicalSwarm
+    Director reviews portfolio, delegates research to specialists.
+    """
+    if not portfolio.positions:
+        return "No open positions to monitor."
+
+    console.print(Panel(
+        "[bold]MONITORING: PORTFOLIO REVIEW[/bold]\n"
+        "[dim]Architecture: HierarchicalSwarm — Director delegates to specialists[/dim]",
+        border_style="blue", box=box.HEAVY,
+    ))
+
+    monitor = make_agent("Portfolio-Monitor", PORTFOLIO_MONITOR_PROMPT)
+    researcher = make_agent("Update-Researcher", RESEARCH_ANALYST_PROMPT +
+        "\nYou are researching updates on existing positions. Check if the thesis still holds.")
+
+    swarm = HierarchicalSwarm(
+        name="Portfolio-Review",
+        agents=[monitor, researcher],
+        max_loops=1,
+        director_model_name=MODEL,
+        feedback_director_model_name=MODEL,
+    )
+
+    result = swarm.run(
+        f"Review the current portfolio and recommend any changes:\n\n{portfolio.summary_str()}"
+    )
+    return result
+
+
+# ─── Trade Execution ─────────────────────────────────────────────────────────
+
+def parse_trade_decision(judgment_text: str) -> dict | None:
+    """Extract trade decision from Judge + Risk Manager output."""
+    text = judgment_text.upper()
+
+    # Find verdict
+    side = None
+    if "BUY YES" in text:
+        side = "YES"
+    elif "BUY NO" in text:
+        side = "NO"
+    elif "NO TRADE" in text or "REJECTED" in text:
+        return None
+
+    if not side:
+        return None
+
+    # Extract numbers
+    prob_match = re.search(r'MY PROBABILITY[:\s]*(\d+)', text)
+    edge_match = re.search(r'EDGE[:\s]*[+-]?(\d+)', text)
+    size_match = re.search(r'POSITION SIZE[:\s]*(\d+)', text)
+
+    return {
+        "side": side,
+        "probability": int(prob_match.group(1)) if prob_match else 55,
+        "edge": int(edge_match.group(1)) if edge_match else 5,
+        "size_pct": int(size_match.group(1)) if size_match else 5,
+    }
+
+
+def parse_markets(scanner_output: str) -> list[dict]:
+    """Extract market questions from scanner output."""
+    markets = []
+    # Try JSON extraction
+    json_match = re.search(r'\[[\s\S]*\]', scanner_output)
+    if json_match:
+        try:
+            parsed = json.loads(json_match.group())
+            if isinstance(parsed, list):
+                for m in parsed:
+                    if isinstance(m, dict) and "question" in m:
+                        markets.append({
+                            "question": m["question"],
+                            "market_yes_price": int(m.get("market_yes_price", 50)),
+                            "category": m.get("category", "general"),
+                        })
+        except json.JSONDecodeError:
+            pass
+
+    # Fallback: generate some markets if parsing failed
+    if not markets:
+        markets = [
+            {"question": "Will Bitcoin close above $150,000 by June 30, 2026?",
+             "market_yes_price": 42, "category": "crypto"},
+            {"question": "Will the Federal Reserve cut interest rates before July 2026?",
+             "market_yes_price": 68, "category": "economics"},
+            {"question": "Will NVIDIA stock price exceed $200 by end of Q2 2026?",
+             "market_yes_price": 55, "category": "tech"},
+        ]
+
+    return markets[:3]
+
+
+# ─── Main Loop ────────────────────────────────────────────────────────────────
+
+def show_portfolio_table(portfolio: Portfolio):
+    """Rich table showing current portfolio state."""
+    table = Table(
+        title="[bold]PORTFOLIO STATE[/bold]",
+        box=box.HEAVY, border_style="cyan",
+        show_lines=True, padding=(0, 1),
+    )
+    table.add_column("Market", style="white", max_width=55)
+    table.add_column("Side", style="bold")
+    table.add_column("Entry", justify="right")
+    table.add_column("Our Prob", justify="right")
+    table.add_column("Edge", justify="right")
+    table.add_column("Cost", justify="right", style="yellow")
+
+    for p in portfolio.positions:
+        side_style = "bold green" if p["side"] == "YES" else "bold red"
+        table.add_row(
+            p["market"][:55],
+            Text(p["side"], style=side_style),
+            f"{p['entry_price']:.0%}",
+            f"{p['our_probability']}%",
+            f"+{p['edge']}%",
+            f"${p['cost']:,.0f}",
+        )
+
+    table.add_section()
+    table.add_row(
+        f"[bold]Cash: ${portfolio.capital:,.0f}[/bold]", "", "", "", "",
+        f"[bold]${sum(p['cost'] for p in portfolio.positions):,.0f}[/bold]",
+    )
+    console.print(table)
+    console.print()
+
+
+def main():
+    # ── Setup ──
+    # Find .env
+    search = os.getcwd()
+    for _ in range(10):
+        candidate = os.path.join(search, ".env")
+        if os.path.isfile(candidate):
+            load_dotenv(candidate)
+            break
+        parent = os.path.dirname(search)
+        if parent == search:
+            break
+        search = parent
+    else:
+        load_dotenv()
+
+    _suppress_noise()
+
+    if not os.environ.get("OPENAI_API_KEY"):
+        console.print("[bold red]ERROR:[/bold red] OPENAI_API_KEY not set. Export it or add to .env")
+        sys.exit(1)
+
+    # ── Phase 0: Onboarding ──
+    config = run_onboarding()
+    goal = config.get("goal", "Trade prediction markets")
+    capital = config.get("capital", 100_000)
+    sectors = config.get("sectors", ["crypto", "economics"])
+    portfolio = Portfolio(capital=float(capital))
+
+    console.print()
+    console.print(Panel(
+        f"[bold green]SWARM INITIALIZED[/bold green]\n\n"
+        f"Goal: {goal}\n"
+        f"Capital: ${portfolio.capital:,.0f}\n"
+        f"Risk: {config.get('risk_tolerance', 'moderate')}\n"
+        f"Sectors: {', '.join(sectors)}\n\n"
+        f"[dim]The swarm will now trade continuously. Ctrl+C to interrupt.[/dim]",
+        border_style="green", box=box.DOUBLE,
+    ))
+    time.sleep(2)
+
+    # ── The Never-Stopping Loop ──
+    while True:
+        try:
+            portfolio.cycle += 1
+            console.print(Panel(
+                f"[bold white]═══ TRADING CYCLE {portfolio.cycle} ═══[/bold white]\n"
+                f"[dim]{datetime.now().strftime('%H:%M:%S')} | "
+                f"Capital: ${portfolio.capital:,.0f} | "
+                f"Positions: {len(portfolio.positions)} | "
+                f"Trades: {len(portfolio.trades)}[/dim]",
+                border_style="bright_white", box=box.DOUBLE,
+            ))
+
+            # ── Phase 1: Market Discovery (MixtureOfAgents) ──
+            scanner_result = run_market_discovery(goal, sectors)
+            markets = parse_markets(scanner_result)
+
+            if not markets:
+                console.print("[yellow]No tradeable markets found. Rescanning...[/yellow]")
+                time.sleep(5)
+                continue
+
+            # Show discovered markets
+            console.print(Panel(
+                "\n".join([
+                    f"  [{i+1}] {m['question'][:70]}\n"
+                    f"      YES @ {m['market_yes_price']}¢ | {m['category']}"
+                    for i, m in enumerate(markets)
+                ]),
+                title="[bold]Markets Discovered[/bold]",
+                border_style="magenta", box=box.ROUNDED,
+            ))
+
+            # ── Phase 2 & 3: Debate + Judge each market ──
+            for market in markets:
+                q = market["question"]
+                price = market["market_yes_price"]
+
+                # GroupChat debate
+                debate_result = run_yes_no_debate(q, price)
+
+                # Sequential judgment
+                judgment = run_judgment(q, price, str(debate_result))
+
+                # Parse and execute trade
+                decision = parse_trade_decision(str(judgment))
+                if decision:
+                    pos = portfolio.execute_trade(
+                        market=q,
+                        side=decision["side"],
+                        probability=decision["probability"],
+                        market_price=price,
+                        edge=decision["edge"],
+                        size_pct=decision["size_pct"],
+                    )
+                    console.print(Panel(
+                        f"[bold green]TRADE EXECUTED[/bold green]\n\n"
+                        f"  {decision['side']} on: {q[:65]}\n"
+                        f"  Entry: {price}¢ | Our prob: {decision['probability']}% | Edge: +{decision['edge']}%\n"
+                        f"  Cost: ${pos['cost']:,.0f} | Contracts: {pos['contracts']}",
+                        border_style="green", box=box.HEAVY,
+                    ))
+                else:
+                    console.print(Panel(
+                        f"[dim]NO TRADE — Edge insufficient or risk rejected[/dim]\n{q[:70]}",
+                        border_style="dim", box=box.ROUNDED,
+                    ))
+
+            # ── Portfolio Summary ──
+            show_portfolio_table(portfolio)
+
+            # ── Phase 4: Portfolio Monitoring (HierarchicalSwarm) ──
+            if portfolio.positions:
+                run_portfolio_monitor(portfolio)
+
+            # ── Brief pause, then next cycle ──
+            console.print(Panel(
+                f"[dim]Cycle {portfolio.cycle} complete. Starting next cycle in 5s...\n"
+                f"Press Ctrl+C to change strategy or exit.[/dim]",
+                border_style="dim",
+            ))
+            time.sleep(5)
+
+        except KeyboardInterrupt:
+            console.print()
+            console.print(Panel(
+                "[bold yellow]SWARM PAUSED[/bold yellow]",
+                border_style="yellow", box=box.DOUBLE,
+            ))
+            console.print("  [1] Change goal")
+            console.print("  [2] Resume trading")
+            console.print("  [3] Exit")
+            choice = console.input("\n[bold cyan]>[/bold cyan] ").strip()
+
+            if choice == "1":
+                new_goal = console.input("[bold cyan]New goal>[/bold cyan] ").strip()
+                if new_goal:
+                    goal = new_goal
+                    console.print(f"[green]Goal updated: {goal}[/green]")
+            elif choice == "3":
+                console.print()
+                show_portfolio_table(portfolio)
+                console.print(Panel(
+                    f"[bold]Final Results[/bold]\n\n"
+                    f"Cycles: {portfolio.cycle}\n"
+                    f"Trades: {len(portfolio.trades)}\n"
+                    f"Remaining capital: ${portfolio.capital:,.0f}",
+                    border_style="cyan", box=box.DOUBLE,
+                ))
+                console.print("[dim]Deep Quant terminated. Goodbye.[/dim]")
+                break
+            # choice 2 or anything else → resume
+            continue
+
+        except Exception as exc:
+            console.print(f"[bold red]Error in cycle {portfolio.cycle}:[/bold red] {exc}")
+            console.print("[dim]Recovering and continuing...[/dim]")
+            time.sleep(3)
+            continue
+
+
+if __name__ == "__main__":
+    main()
