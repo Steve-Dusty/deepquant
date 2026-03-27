@@ -195,10 +195,13 @@ def make_agent(name: str, prompt: str, model: str = None, **kwargs) -> Agent:
     return Agent(**defaults)
 
 
-# ─── Portfolio Tracker (simple, in-memory) ────────────────────────────────────
+# ─── Portfolio Tracker ─────────────────────────────────────────────────────────
+# Thin wrapper around dict-based positions for the Swarms trading loop.
+# Kept intentionally simple — the full dataclass-based Portfolio lives in
+# portfolio.py and is used by engine.py for the 12-layer pipeline.
 
 class Portfolio:
-    """Tracks positions, P&L, and trade history."""
+    """Tracks positions, P&L, and trade history for the Swarms trading loop."""
 
     def __init__(self, capital: float = 100_000):
         self.starting_capital = capital
@@ -225,6 +228,8 @@ class Portfolio:
         }
         self.positions.append(position)
         self.trades.append(position)
+        _log_event("TradeExecutor", "trade_executed", f"BUY {side} on {market[:40]}")
+        _write_dashboard_state(self, "risk", 7, "")
         return position
 
     def summary_str(self) -> str:
