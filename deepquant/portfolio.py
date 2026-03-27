@@ -1,15 +1,25 @@
 """
 Deep Quant - Portfolio State Management
 Manages positions, trades, research findings, and events with thread-safe access.
+
+Aerospike Integration:
+  When an Aerospike server is available, all mutations are persisted automatically.
+  The in-memory state remains the source of truth for the running process, while
+  Aerospike provides durability, cross-session recovery, and analytics (HLL, CDTs).
+  If Aerospike is unavailable, the system runs in-memory-only as before.
 """
 
 from __future__ import annotations
 
+import logging
+import os
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Optional
+
+logger = logging.getLogger("deepquant.portfolio")
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +99,9 @@ class Portfolio:
 
     All mutations to the events list are protected by a threading.Lock so that
     multiple agents running concurrently can safely record events.
+
+    When Aerospike is available, every mutation is also persisted to the database
+    using CDT operations, HyperLogLog tracking, and TTL-based expiration.
     """
 
     def __init__(
@@ -97,6 +110,7 @@ class Portfolio:
         goal: str = "",
         risk_tolerance: str = "moderate",
         sectors: list[str] | None = None,
+        session_id: str | None = None,
     ) -> None:
         # Core financials
         self.capital: float = capital
@@ -124,6 +138,22 @@ class Portfolio:
         # Thread safety
         self._lock = threading.Lock()
 
+        # Aerospike persistence (opt-in, graceful fallback)
+        self._store = None
+        self._session_id = session_id or os.environ.get("DEEPQUANT_SESSION", "default")
+        try:
+            from deepquant.aerospike_store import AerospikeStore
+            self._store = AerospikeStore(session_id=self._session_id)
+            if not self._store.connected:
+                self._store = None
+        except Exception:
+            self._store = None
+
+    @property
+    def aerospike_connected(self) -> bool:
+        """Whether Aerospike persistence is active."""
+        return self._store is not None and self._store.connected
+
     # ------------------------------------------------------------------
     # Events
     # ------------------------------------------------------------------
@@ -135,7 +165,7 @@ class Portfolio:
         content: str,
         data: dict[str, Any] | None = None,
     ) -> Event:
-        """Record an event (thread-safe)."""
+        """Record an event (thread-safe). Persisted to Aerospike with TTL."""
         event = Event(
             timestamp=datetime.utcnow(),
             event_type=event_type,
@@ -145,6 +175,18 @@ class Portfolio:
         )
         with self._lock:
             self.events.append(event)
+        # Persist to Aerospike (auto-expires via TTL)
+        if self._store:
+            try:
+                self._store.save_event({
+                    "event_type": event_type,
+                    "agent": agent,
+                    "content": content,
+                    "data": data or {},
+                    "timestamp": event.timestamp.isoformat(),
+                })
+            except Exception:
+                pass  # never let persistence failure break the pipeline
         return event
 
     def get_recent_events(self, n: int = 20) -> list[Event]:
@@ -165,7 +207,11 @@ class Portfolio:
         score: float = 0.0,
         thesis: str = "",
     ) -> Position:
-        """Open a new position and deduct capital."""
+        """Open a new position and deduct capital.
+
+        Persisted to Aerospike using CDT Map operations for atomic
+        sub-document writes. HLL tracks unique tickers automatically.
+        """
         cost = entry_price * quantity
         if side == "long":
             self.capital -= cost
@@ -181,6 +227,23 @@ class Portfolio:
             thesis=thesis,
         )
         self.positions[ticker] = position
+
+        # Persist to Aerospike (CDT Map ops + HLL ticker tracking)
+        if self._store:
+            try:
+                self._store.save_position(ticker, {
+                    "ticker": ticker,
+                    "side": side,
+                    "entry_price": entry_price,
+                    "quantity": quantity,
+                    "current_price": entry_price,
+                    "pnl": 0.0,
+                    "score": score,
+                    "thesis": thesis,
+                    "timestamp": position.timestamp.isoformat(),
+                })
+            except Exception:
+                pass
 
         self.add_event(
             event_type="position_opened",
@@ -216,6 +279,21 @@ class Portfolio:
         )
         self.trades.append(trade)
 
+        # Remove position from Aerospike, append trade to log
+        if self._store:
+            try:
+                self._store.remove_position(ticker)
+                self._store.save_trade({
+                    "ticker": ticker,
+                    "action": action,
+                    "price": exit_price,
+                    "quantity": pos.quantity,
+                    "reason": reason or f"Closed {pos.side} position",
+                    "timestamp": trade.timestamp.isoformat(),
+                })
+            except Exception:
+                pass
+
         self.add_event(
             event_type="position_closed",
             agent="portfolio",
@@ -240,7 +318,11 @@ class Portfolio:
         quantity: int,
         reason: str = "",
     ) -> Trade:
-        """Record a trade without modifying positions (for external tracking)."""
+        """Record a trade without modifying positions (for external tracking).
+
+        Appended to Aerospike's trade log using CDT List append —
+        atomic, no read-modify-write race conditions.
+        """
         trade = Trade(
             timestamp=datetime.utcnow(),
             ticker=ticker,
@@ -250,6 +332,20 @@ class Portfolio:
             reason=reason,
         )
         self.trades.append(trade)
+
+        # Append to Aerospike trade log (CDT List append)
+        if self._store:
+            try:
+                self._store.save_trade({
+                    "ticker": ticker,
+                    "action": action,
+                    "price": price,
+                    "quantity": quantity,
+                    "reason": reason,
+                    "timestamp": trade.timestamp.isoformat(),
+                })
+            except Exception:
+                pass
 
         self.add_event(
             event_type="trade",
@@ -278,7 +374,11 @@ class Portfolio:
         content: str,
         score: float = 0.0,
     ) -> ResearchFinding:
-        """Store a research finding keyed by ticker."""
+        """Store a research finding keyed by ticker.
+
+        Persisted to Aerospike with TTL-based expiration (stale research
+        auto-expires after 3 days). Uses CDT Map for atomic field updates.
+        """
         finding = ResearchFinding(
             ticker=ticker,
             layer=layer,
@@ -287,6 +387,19 @@ class Portfolio:
             score=score,
         )
         self.findings.setdefault(ticker, []).append(finding)
+
+        # Persist to Aerospike (TTL auto-expires stale research)
+        if self._store:
+            try:
+                self._store.save_finding({
+                    "ticker": ticker,
+                    "layer": layer,
+                    "agent": agent,
+                    "content": content,
+                    "score": score,
+                })
+            except Exception:
+                pass
 
         self.add_event(
             event_type="research",
@@ -315,6 +428,17 @@ class Portfolio:
         )
         self.research_tasks.append(task)
 
+        if self._store:
+            try:
+                self._store.save_task({
+                    "task_id": task.task_id,
+                    "description": description,
+                    "priority": priority,
+                    "branch": branch,
+                })
+            except Exception:
+                pass
+
         self.add_event(
             event_type="task_created",
             agent="goal_decomposer",
@@ -328,6 +452,13 @@ class Portfolio:
         for task in self.research_tasks:
             if task.task_id == task_id:
                 task.status = status
+
+                if self._store:
+                    try:
+                        self._store.update_task_status(task_id, status)
+                    except Exception:
+                        pass
+
                 self.add_event(
                     event_type="task_updated",
                     agent="pipeline",
@@ -346,7 +477,11 @@ class Portfolio:
         return sum(pos.pnl for pos in self.positions.values())
 
     def get_portfolio_summary(self) -> dict[str, Any]:
-        """Return a comprehensive snapshot of portfolio state."""
+        """Return a comprehensive snapshot of portfolio state.
+
+        Includes Aerospike analytics (HLL unique counts) when connected.
+        Also persists the snapshot to Aerospike for cross-session recovery.
+        """
         open_positions = {
             ticker: {
                 "side": pos.side,
@@ -369,7 +504,7 @@ class Portfolio:
         for task in self.research_tasks:
             tasks_by_status[task.status] = tasks_by_status.get(task.status, 0) + 1
 
-        return {
+        summary = {
             "capital_available": round(self.capital, 2),
             "capital_invested": round(invested, 2),
             "total_value": round(self.capital + invested + total_pnl, 2),
@@ -386,6 +521,102 @@ class Portfolio:
             "sectors": self.sectors,
             "uptime_seconds": (datetime.utcnow() - self.start_time).total_seconds(),
         }
+
+        # Enrich with Aerospike HLL analytics
+        if self._store:
+            try:
+                analytics = self._store.get_analytics_summary()
+                summary["aerospike_analytics"] = analytics
+                # Persist snapshot for cross-session recovery
+                self._store.save_portfolio_state(summary)
+            except Exception:
+                pass
+
+        return summary
+
+    # ------------------------------------------------------------------
+    # Aerospike-powered queries
+    # ------------------------------------------------------------------
+
+    def get_high_conviction_findings(self, min_score: float = 60.0) -> list[dict[str, Any]]:
+        """Query high-confidence research findings via Aerospike secondary index.
+
+        Uses server-side filtering — only strong signals cross the network.
+        Falls back to in-memory filtering if Aerospike is unavailable.
+        """
+        if self._store:
+            try:
+                return self._store.query_high_score_findings(min_score)
+            except Exception:
+                pass
+        # Fallback: in-memory filter
+        results = []
+        for ticker_findings in self.findings.values():
+            for f in ticker_findings:
+                if f.score >= min_score:
+                    results.append({
+                        "ticker": f.ticker, "layer": f.layer,
+                        "agent": f.agent, "score": f.score,
+                        "content": f.content,
+                    })
+        return results
+
+    def get_events_by_type(self, event_type: str) -> list[dict[str, Any]]:
+        """Query events by type via Aerospike secondary index.
+
+        Server-side filtering by event_type + session expression.
+        """
+        if self._store:
+            try:
+                return self._store.query_events_by_type(event_type)
+            except Exception:
+                pass
+        return [
+            {"event_type": e.event_type, "agent": e.agent, "content": e.content}
+            for e in self.events if e.event_type == event_type
+        ]
+
+    def restore_from_aerospike(self) -> bool:
+        """Restore portfolio state from a previous Aerospike session.
+
+        Enables cross-session persistence — restart the app and pick up
+        where you left off. Returns True if state was restored.
+        """
+        if not self._store:
+            return False
+        try:
+            state = self._store.load_portfolio_state()
+            if not state:
+                return False
+
+            self.capital = state.get("capital_available", self.capital)
+            self.goal = state.get("goal", self.goal)
+            self.risk_tolerance = state.get("risk_tolerance", self.risk_tolerance)
+            self.sectors = state.get("sectors", self.sectors)
+            self.cycle_count = state.get("cycle_count", 0)
+
+            # Restore positions from Aerospike
+            aero_positions = self._store.get_all_positions()
+            for ticker, pos_data in aero_positions.items():
+                self.positions[ticker] = Position(
+                    ticker=ticker,
+                    side=pos_data.get("side", "long"),
+                    entry_price=pos_data.get("entry_price", 0.0),
+                    quantity=pos_data.get("quantity", 0),
+                    current_price=pos_data.get("current_price", 0.0),
+                    pnl=pos_data.get("pnl", 0.0),
+                    score=pos_data.get("score", 0.0),
+                    thesis=pos_data.get("thesis", ""),
+                )
+
+            logger.info(
+                "Restored session '%s': %d positions, cycle %d",
+                self._session_id, len(self.positions), self.cycle_count,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Failed to restore from Aerospike: %s", exc)
+            return False
 
     def __repr__(self) -> str:
         summary = self.get_portfolio_summary()

@@ -178,6 +178,14 @@ def _get_spinner_frame() -> str:
     return SPINNER_FRAMES[idx]
 
 
+def _mini_bar(value: int, max_val: int, width: int = 10) -> str:
+    """Render a tiny horizontal bar chart."""
+    if max_val <= 0:
+        return "\u2591" * width
+    filled = min(int((value / max_val) * width), width)
+    return "\u2588" * filled + "\u2591" * (width - filled)
+
+
 def _truncate(text: str, max_len: int = 40) -> str:
     """Truncate text with ellipsis if too long."""
     if len(text) <= max_len:
@@ -300,8 +308,16 @@ class TerminalUI:
         center.append(f"P&L: {pnl_sign}${total_pnl:,.2f}", style=pnl_style)
         center.append(f" / ${capital:,.0f}", style="dim white")
 
-        # Right: uptime
+        # Right: aerospike status + uptime
         right = Text()
+        aero_connected = getattr(p, "aerospike_connected", False)
+        if aero_connected:
+            right.append("\u25cf ", style="bold green")
+            right.append("AERO", style="bold green")
+        else:
+            right.append("\u25cb ", style="dim")
+            right.append("AERO", style="dim")
+        right.append("  ", style="dim")
         right.append("\u2191 ", style="bold cyan")
         right.append(uptime, style="bold bright_white")
         right.append("  ", style="dim")
@@ -707,6 +723,158 @@ class TerminalUI:
             padding=(0, 0),
         )
 
+    # ── Aerospike Dashboard ──────────────────────────────────────────────
+
+    def make_aerospike_panel(self) -> Panel:
+        """Live Aerospike persistence dashboard showing connection status,
+        HLL analytics, and data store metrics."""
+        p = self.portfolio
+        connected = getattr(p, "aerospike_connected", False)
+        store = getattr(p, "_store", None)
+
+        lines: list[Text] = []
+
+        # Connection status
+        status_line = Text("  ")
+        if connected:
+            status_line.append("\u25cf ", style="bold green")
+            status_line.append("AEROSPIKE", style="bold green")
+            status_line.append("  connected", style="dim green")
+        else:
+            status_line.append("\u25cb ", style="dim red")
+            status_line.append("AEROSPIKE", style="dim red")
+            status_line.append("  offline (in-memory mode)", style="dim")
+        lines.append(status_line)
+        lines.append(Text(""))
+
+        if connected and store:
+            # HLL Analytics — unique counts
+            try:
+                analytics = store.get_analytics_summary()
+            except Exception:
+                analytics = {"unique_tickers": 0, "unique_markets": 0, "unique_agents": 0}
+
+            hll_header = Text("  ")
+            hll_header.append("HLL ANALYTICS", style="bold bright_white")
+            hll_header.append("  (probabilistic)", style="dim")
+            lines.append(hll_header)
+
+            # Unique tickers
+            ticker_line = Text("  ")
+            ticker_count = analytics.get("unique_tickers", 0)
+            ticker_line.append("  Unique tickers:  ", style="dim cyan")
+            ticker_line.append(f"{ticker_count}", style="bold bright_white")
+            ticker_bar = _mini_bar(ticker_count, 100)
+            ticker_line.append(f"  {ticker_bar}", style="cyan")
+            lines.append(ticker_line)
+
+            # Unique markets
+            market_line = Text("  ")
+            market_count = analytics.get("unique_markets", 0)
+            market_line.append("  Unique markets:  ", style="dim cyan")
+            market_line.append(f"{market_count}", style="bold bright_white")
+            market_bar = _mini_bar(market_count, 100)
+            market_line.append(f"  {market_bar}", style="cyan")
+            lines.append(market_line)
+
+            # Unique agents
+            agent_line = Text("  ")
+            agent_count = analytics.get("unique_agents", 0)
+            agent_line.append("  Unique agents:   ", style="dim cyan")
+            agent_line.append(f"{agent_count}", style="bold bright_white")
+            lines.append(agent_line)
+
+            lines.append(Text(""))
+
+            # Data store metrics
+            store_header = Text("  ")
+            store_header.append("PERSISTED DATA", style="bold bright_white")
+            lines.append(store_header)
+
+            # Trade count
+            try:
+                trade_count = store.get_trade_count()
+            except Exception:
+                trade_count = 0
+            trade_line = Text("  ")
+            trade_line.append("  Trades (log):    ", style="dim cyan")
+            trade_line.append(f"{trade_count}", style="bold bright_white")
+            trade_line.append("  CDT List", style="dim")
+            lines.append(trade_line)
+
+            # Positions
+            pos_line = Text("  ")
+            pos_line.append("  Positions:       ", style="dim cyan")
+            pos_line.append(f"{len(p.positions)}", style="bold bright_white")
+            pos_line.append("  CDT Map", style="dim")
+            lines.append(pos_line)
+
+            # Findings
+            findings_count = sum(len(v) for v in p.findings.values())
+            find_line = Text("  ")
+            find_line.append("  Findings:        ", style="dim cyan")
+            find_line.append(f"{findings_count}", style="bold bright_white")
+            find_line.append("  TTL: 3d", style="dim yellow")
+            lines.append(find_line)
+
+            # Events
+            event_line = Text("  ")
+            event_line.append("  Events:          ", style="dim cyan")
+            event_line.append(f"{len(p.events)}", style="bold bright_white")
+            event_line.append("  TTL: 7d", style="dim yellow")
+            lines.append(event_line)
+
+            lines.append(Text(""))
+
+            # Features in use
+            feat_header = Text("  ")
+            feat_header.append("AEROSPIKE FEATURES", style="bold bright_white")
+            lines.append(feat_header)
+
+            features = [
+                ("\u2713", "green", "CDT Map ops", "atomic position updates"),
+                ("\u2713", "green", "CDT List ops", "append-only trade log"),
+                ("\u2713", "green", "HyperLogLog", "unique tracking (~2KB)"),
+                ("\u2713", "green", "Expressions", "server-side filtering"),
+                ("\u2713", "green", "TTL expiry", "auto-cleanup findings/events"),
+                ("\u2713", "green", "Secondary idx", "score/type queries"),
+                ("\u2713", "green", "Batch ops", "multi-key reads"),
+            ]
+            for icon, color, name, desc in features:
+                feat_line = Text("  ")
+                feat_line.append(f"  {icon} ", style=f"bold {color}")
+                feat_line.append(f"{name:<15s}", style="cyan")
+                feat_line.append(desc, style="dim")
+                lines.append(feat_line)
+        else:
+            # Offline guidance
+            hint = Text("  ")
+            hint.append("  Start Aerospike to enable persistence:\n", style="dim")
+            lines.append(hint)
+            cmd = Text("  ")
+            cmd.append("  docker run -d --name aerospike \\\n", style="dim cyan")
+            lines.append(cmd)
+            cmd2 = Text("  ")
+            cmd2.append("    -p 3000-3002:3000-3002 \\\n", style="dim cyan")
+            lines.append(cmd2)
+            cmd3 = Text("  ")
+            cmd3.append("    aerospike/aerospike-server", style="dim cyan")
+            lines.append(cmd3)
+            lines.append(Text(""))
+            fallback = Text("  ")
+            fallback.append("  pip install aerospike", style="dim cyan")
+            lines.append(fallback)
+
+        content = Group(*lines)
+        return Panel(
+            content,
+            title="[bold bright_white] AEROSPIKE [/]",
+            title_align="left",
+            border_style="bright_magenta",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+
     # ── Footer ───────────────────────────────────────────────────────────
 
     def make_footer(self) -> Panel:
@@ -781,10 +949,11 @@ class TerminalUI:
             Layout(name="live_feed", ratio=3),
         )
 
-        # Bottom: portfolio (left) + swarm status (right)
+        # Bottom: portfolio (left) + swarm status (center) + aerospike (right)
         layout["bottom"].split_row(
             Layout(name="portfolio", ratio=2),
-            Layout(name="swarm_status", ratio=3),
+            Layout(name="swarm_status", ratio=2),
+            Layout(name="aerospike", ratio=2),
         )
 
         # Populate panels
@@ -793,6 +962,7 @@ class TerminalUI:
         layout["live_feed"].update(self.make_live_feed())
         layout["portfolio"].update(self.make_portfolio_panel())
         layout["swarm_status"].update(self.make_swarm_status())
+        layout["aerospike"].update(self.make_aerospike_panel())
         layout["footer"].update(self.make_footer())
 
         return layout
@@ -1030,6 +1200,15 @@ def show_shutdown(portfolio: "Portfolio | None" = None) -> None:
         positions = portfolio.get_active_positions() if hasattr(portfolio, "get_active_positions") else {}
         pos_count = len(positions) if positions else 0
         stats.add_row("Positions", f"[bright_white]{pos_count}[/]")
+
+        # Aerospike persistence status
+        aero_connected = getattr(portfolio, "aerospike_connected", False)
+        if aero_connected:
+            stats.add_row("Aerospike", "[bold green]Persisted[/] \u2014 restore with DEEPQUANT_SESSION")
+            session_id = getattr(portfolio, "_session_id", "default")
+            stats.add_row("Session ID", f"[cyan]{session_id}[/]")
+        else:
+            stats.add_row("Aerospike", "[dim]Offline (state not saved)[/dim]")
 
         lines.append(Text(""))
         content = Group(*lines, stats, Text("\n"))

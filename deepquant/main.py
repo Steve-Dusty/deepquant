@@ -42,6 +42,12 @@ from deepquant.prompts import (
     RISK_MANAGER_PROMPT,
     PORTFOLIO_MONITOR_PROMPT,
 )
+from deepquant.overmind_panel import (
+    handle_command as overmind_handle_command,
+    render_cycle_ticker as overmind_cycle_ticker,
+    is_overmind_reachable,
+)
+from deepquant.data_feeds import DataFeed
 
 # ─── Dashboard State Bridge ──────────────────────────────────────────────
 _STATE_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "agent_workspace", "deepquant_state.json")
@@ -305,7 +311,7 @@ def run_market_discovery(goal: str, sectors: list[str]) -> str:
     return result
 
 
-def run_yes_no_debate(market_question: str, market_price: int) -> str:
+def run_yes_no_debate(market_question: str, market_price: int, real_data_context: str = "") -> str:
     """
     ARCHITECTURE: GroupChat
     YES Advocate, NO Advocate, Research Analyst, and Sentiment Analyst
@@ -332,6 +338,7 @@ def run_yes_no_debate(market_question: str, market_price: int) -> str:
         speaker_function="round-robin-speaker",
     )
 
+    data_block = f"\n\n{real_data_context}" if real_data_context else ""
     result = debate.run(
         f"We are evaluating this prediction market:\n"
         f'"{market_question}"\n'
@@ -340,11 +347,12 @@ def run_yes_no_debate(market_question: str, market_price: int) -> str:
         f"@YES-Advocate: Then make your strongest YES case.\n"
         f"@NO-Advocate: Then tear it apart with your NO case.\n"
         f"@Sentiment-Analyst: Provide sentiment analysis and contrarian signals."
+        f"{data_block}"
     )
     return result
 
 
-def run_judgment(market_question: str, market_price: int, debate_result: str) -> str:
+def run_judgment(market_question: str, market_price: int, debate_result: str, real_data_context: str = "") -> str:
     """
     ARCHITECTURE: SequentialWorkflow
     Judge analyzes the debate → Risk Manager approves/rejects.
@@ -364,12 +372,14 @@ def run_judgment(market_question: str, market_price: int, debate_result: str) ->
         max_loops=1,
     )
 
+    data_block = f"\n\nREAL-TIME DATA:\n{real_data_context}" if real_data_context else ""
     result = workflow.run(
         f"MARKET: {market_question}\n"
         f"MARKET PRICE: YES @ {market_price}¢\n\n"
         f"DEBATE TRANSCRIPT:\n{debate_result[:3000]}\n\n"
         f"Judge: Analyze the debate and produce your verdict.\n"
         f"Risk Manager: Review the Judge's trade recommendation and approve or reject."
+        f"{data_block}"
     )
     return result
 
@@ -528,6 +538,37 @@ def main():
         console.print("[bold red]ERROR:[/bold red] OPENAI_API_KEY not set. Export it or add to .env")
         sys.exit(1)
 
+    # ── Overmind Integration ──
+    _overmind_active = False
+    try:
+        import overmind_sdk
+        overmind_sdk.init(
+            service_name="deepquant",
+            environment=os.environ.get("DEEPQUANT_ENV", "development"),
+            providers=["openai", "anthropic"],
+        )
+        if is_overmind_reachable():
+            console.print(
+                "[bright_magenta]overmind[/bright_magenta] "
+                "[green]connected[/green] — tracing all agent LLM calls. "
+                "[dim]Type /overmind during pause to view dashboard.[/dim]"
+            )
+            _overmind_active = True
+        else:
+            console.print(
+                "[bright_magenta]overmind[/bright_magenta] "
+                "[yellow]SDK loaded, API not reachable[/yellow] — "
+                "[dim]traces will be sent once Overmind is running.[/dim]"
+            )
+            _overmind_active = True  # SDK still buffers traces
+    except ImportError:
+        console.print(
+            "[dim]overmind SDK not installed — run 'pip install overmind-sdk' "
+            "for agent tracing & optimization.[/dim]"
+        )
+    except Exception as exc:
+        console.print(f"[dim]overmind init skipped: {exc}[/dim]")
+
     # ── Phase 0: Onboarding ──
     config = run_onboarding()
     goal = config.get("goal", "Trade prediction markets")
@@ -535,13 +576,20 @@ def main():
     sectors = config.get("sectors", ["crypto", "economics"])
     portfolio = Portfolio(capital=float(capital))
 
+    # ── Data Feeds (real market data via APIs) ──
+    data_feed = DataFeed()
+    console.print()
+    console.print("[bold cyan]Pulling live market data...[/bold cyan]")
+    feed_counts = data_feed.refresh(console=console)
+
     console.print()
     console.print(Panel(
         f"[bold green]SWARM INITIALIZED[/bold green]\n\n"
         f"Goal: {goal}\n"
         f"Capital: ${portfolio.capital:,.0f}\n"
         f"Risk: {config.get('risk_tolerance', 'moderate')}\n"
-        f"Sectors: {', '.join(sectors)}\n\n"
+        f"Sectors: {', '.join(sectors)}\n"
+        f"Data: {data_feed.summary_str()}\n\n"
         f"[dim]The swarm will now trade continuously. Ctrl+C to interrupt.[/dim]",
         border_style="green", box=box.DOUBLE,
     ))
@@ -562,11 +610,24 @@ def main():
                 border_style="bright_white", box=box.DOUBLE,
             ))
 
+            # ── Refresh real data at the top of each cycle ──
+            data_feed.refresh(console=console)
+
             # ── Phase 1: Market Discovery (MixtureOfAgents) ──
             _log_event("MarketScanner", "agent_start", "Scanning prediction markets")
             _write_dashboard_state(portfolio, "discovery", 1, goal)
-            scanner_result = run_market_discovery(goal, sectors)
-            markets = parse_markets(scanner_result)
+            # Try real prediction markets first, fall back to LLM discovery
+            real_markets = data_feed.get_prediction_markets()
+            if real_markets:
+                markets = real_markets[:3]
+                console.print(Panel(
+                    f"[bold green]Using REAL prediction markets[/bold green] "
+                    f"({len(real_markets)} found from Kalshi/Polymarket)",
+                    border_style="green", box=box.ROUNDED,
+                ))
+            else:
+                scanner_result = run_market_discovery(goal, sectors)
+                markets = parse_markets(scanner_result)
             _log_event("MarketScanner", "agent_done", f"Found {len(markets)} markets")
 
             if not markets:
@@ -590,20 +651,22 @@ def main():
                 q = market["question"]
                 price = market["market_yes_price"]
 
-                # GroupChat debate
+                # GroupChat debate (with real data context)
                 _log_event("YES-Advocate", "agent_start", f"Debating: {q[:50]}")
                 _log_event("NO-Advocate", "agent_start", f"Debating: {q[:50]}")
                 _log_event("Research-Analyst", "agent_start", f"Researching: {q[:50]}")
                 _log_event("Sentiment-Analyst", "agent_start", f"Sentiment: {q[:50]}")
                 _write_dashboard_state(portfolio, "debate", 3, goal)
-                debate_result = run_yes_no_debate(q, price)
+                debate_ctx = data_feed.get_debate_context(q) + "\n\n" + data_feed.get_sentiment_context()
+                debate_result = run_yes_no_debate(q, price, real_data_context=debate_ctx)
                 _log_event("YES-Advocate", "agent_done", "Debate complete")
                 _log_event("NO-Advocate", "agent_done", "Debate complete")
 
-                # Sequential judgment
+                # Sequential judgment (with real research context)
                 _log_event("Chief-Judge", "agent_start", f"Judging: {q[:50]}")
                 _write_dashboard_state(portfolio, "judgment", 6, goal)
-                judgment = run_judgment(q, price, str(debate_result))
+                research_ctx = data_feed.get_research_context()
+                judgment = run_judgment(q, price, str(debate_result), real_data_context=research_ctx)
                 _log_event("Chief-Judge", "agent_done", "Verdict delivered")
                 _log_event("Risk-Manager", "agent_start", "Reviewing trade")
                 _write_dashboard_state(portfolio, "risk", 7, goal)
@@ -649,10 +712,14 @@ def main():
             _log_event("Engine", "cycle_complete", f"Cycle {portfolio.cycle} done — {len(portfolio.trades)} total trades")
             _write_dashboard_state(portfolio, "idle", 0, goal)
 
+            # ── Overmind cycle ticker ──
+            if _overmind_active:
+                overmind_cycle_ticker(console, portfolio.cycle)
+
             # ── Brief pause, then next cycle ──
             console.print(Panel(
                 f"[dim]Cycle {portfolio.cycle} complete. Starting next cycle in 5s...\n"
-                f"Press Ctrl+C to change strategy or exit.[/dim]",
+                f"Press Ctrl+C to change strategy, type /overmind to view dashboard, or exit.[/dim]",
                 border_style="dim",
             ))
             time.sleep(5)
@@ -666,26 +733,50 @@ def main():
             console.print("  [1] Change goal")
             console.print("  [2] Resume trading")
             console.print("  [3] Exit")
-            choice = console.input("\n[bold cyan]>[/bold cyan] ").strip()
-
-            if choice == "1":
-                new_goal = console.input("[bold cyan]New goal>[/bold cyan] ").strip()
-                if new_goal:
-                    goal = new_goal
-                    console.print(f"[green]Goal updated: {goal}[/green]")
-            elif choice == "3":
+            if _overmind_active:
                 console.print()
-                show_portfolio_table(portfolio)
-                console.print(Panel(
-                    f"[bold]Final Results[/bold]\n\n"
-                    f"Cycles: {portfolio.cycle}\n"
-                    f"Trades: {len(portfolio.trades)}\n"
-                    f"Remaining capital: ${portfolio.capital:,.0f}",
-                    border_style="cyan", box=box.DOUBLE,
-                ))
-                console.print("[dim]Deep Quant terminated. Goodbye.[/dim]")
-                break
-            # choice 2 or anything else → resume
+                console.print("  [dim]/overmind          — full dashboard[/dim]")
+                console.print("  [dim]/overmind cost     — cost breakdown[/dim]")
+                console.print("  [dim]/overmind agents   — agent stats[/dim]")
+                console.print("  [dim]/overmind suggest  — improvements[/dim]")
+                console.print("  [dim]/overmind traces   — recent traces[/dim]")
+
+            # Command loop — stays in pause until user resumes or exits
+            while True:
+                choice = console.input("\n[bold cyan]>[/bold cyan] ").strip()
+
+                # Handle /overmind commands
+                if choice.startswith("/"):
+                    if overmind_handle_command(console, choice):
+                        continue  # stay in pause, let them run more commands
+                    else:
+                        console.print(f"[dim]Unknown command: {choice}[/dim]")
+                        continue
+
+                if choice == "1":
+                    new_goal = console.input("[bold cyan]New goal>[/bold cyan] ").strip()
+                    if new_goal:
+                        goal = new_goal
+                        console.print(f"[green]Goal updated: {goal}[/green]")
+                    break  # resume trading
+                elif choice == "3":
+                    console.print()
+                    show_portfolio_table(portfolio)
+                    if _overmind_active:
+                        console.print("[bright_magenta]Final Overmind Summary:[/bright_magenta]")
+                        overmind_cycle_ticker(console, portfolio.cycle)
+                    console.print(Panel(
+                        f"[bold]Final Results[/bold]\n\n"
+                        f"Cycles: {portfolio.cycle}\n"
+                        f"Trades: {len(portfolio.trades)}\n"
+                        f"Remaining capital: ${portfolio.capital:,.0f}",
+                        border_style="cyan", box=box.DOUBLE,
+                    ))
+                    console.print("[dim]Deep Quant terminated. Goodbye.[/dim]")
+                    sys.exit(0)
+                else:
+                    # choice 2 or anything else → resume
+                    break
             continue
 
         except Exception as exc:
