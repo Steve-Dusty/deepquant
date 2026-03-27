@@ -47,6 +47,7 @@ from deepquant.overmind_panel import (
     render_cycle_ticker as overmind_cycle_ticker,
     is_overmind_reachable,
 )
+from deepquant.data_feeds import DataFeed
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 MODEL = os.environ.get("DEEPQUANT_MODEL", "gpt-4.1-nano")
@@ -205,7 +206,7 @@ def run_market_discovery(goal: str, sectors: list[str]) -> str:
     return result
 
 
-def run_yes_no_debate(market_question: str, market_price: int) -> str:
+def run_yes_no_debate(market_question: str, market_price: int, real_data_context: str = "") -> str:
     """
     ARCHITECTURE: GroupChat
     YES Advocate, NO Advocate, Research Analyst, and Sentiment Analyst
@@ -232,6 +233,7 @@ def run_yes_no_debate(market_question: str, market_price: int) -> str:
         speaker_function="round-robin-speaker",
     )
 
+    data_block = f"\n\n{real_data_context}" if real_data_context else ""
     result = debate.run(
         f"We are evaluating this prediction market:\n"
         f'"{market_question}"\n'
@@ -240,11 +242,12 @@ def run_yes_no_debate(market_question: str, market_price: int) -> str:
         f"@YES-Advocate: Then make your strongest YES case.\n"
         f"@NO-Advocate: Then tear it apart with your NO case.\n"
         f"@Sentiment-Analyst: Provide sentiment analysis and contrarian signals."
+        f"{data_block}"
     )
     return result
 
 
-def run_judgment(market_question: str, market_price: int, debate_result: str) -> str:
+def run_judgment(market_question: str, market_price: int, debate_result: str, real_data_context: str = "") -> str:
     """
     ARCHITECTURE: SequentialWorkflow
     Judge analyzes the debate → Risk Manager approves/rejects.
@@ -264,12 +267,14 @@ def run_judgment(market_question: str, market_price: int, debate_result: str) ->
         max_loops=1,
     )
 
+    data_block = f"\n\nREAL-TIME DATA:\n{real_data_context}" if real_data_context else ""
     result = workflow.run(
         f"MARKET: {market_question}\n"
         f"MARKET PRICE: YES @ {market_price}¢\n\n"
         f"DEBATE TRANSCRIPT:\n{debate_result[:3000]}\n\n"
         f"Judge: Analyze the debate and produce your verdict.\n"
         f"Risk Manager: Review the Judge's trade recommendation and approve or reject."
+        f"{data_block}"
     )
     return result
 
@@ -466,13 +471,20 @@ def main():
     sectors = config.get("sectors", ["crypto", "economics"])
     portfolio = Portfolio(capital=float(capital))
 
+    # ── Data Feeds (real market data via APIs) ──
+    data_feed = DataFeed()
+    console.print()
+    console.print("[bold cyan]Pulling live market data...[/bold cyan]")
+    feed_counts = data_feed.refresh(console=console)
+
     console.print()
     console.print(Panel(
         f"[bold green]SWARM INITIALIZED[/bold green]\n\n"
         f"Goal: {goal}\n"
         f"Capital: ${portfolio.capital:,.0f}\n"
         f"Risk: {config.get('risk_tolerance', 'moderate')}\n"
-        f"Sectors: {', '.join(sectors)}\n\n"
+        f"Sectors: {', '.join(sectors)}\n"
+        f"Data: {data_feed.summary_str()}\n\n"
         f"[dim]The swarm will now trade continuously. Ctrl+C to interrupt.[/dim]",
         border_style="green", box=box.DOUBLE,
     ))
@@ -491,9 +503,22 @@ def main():
                 border_style="bright_white", box=box.DOUBLE,
             ))
 
+            # ── Refresh real data at the top of each cycle ──
+            data_feed.refresh(console=console)
+
             # ── Phase 1: Market Discovery (MixtureOfAgents) ──
-            scanner_result = run_market_discovery(goal, sectors)
-            markets = parse_markets(scanner_result)
+            # Try real prediction markets first, fall back to LLM discovery
+            real_markets = data_feed.get_prediction_markets()
+            if real_markets:
+                markets = real_markets[:3]
+                console.print(Panel(
+                    f"[bold green]Using REAL prediction markets[/bold green] "
+                    f"({len(real_markets)} found from Kalshi/Polymarket)",
+                    border_style="green", box=box.ROUNDED,
+                ))
+            else:
+                scanner_result = run_market_discovery(goal, sectors)
+                markets = parse_markets(scanner_result)
 
             if not markets:
                 console.print("[yellow]No tradeable markets found. Rescanning...[/yellow]")
@@ -516,11 +541,13 @@ def main():
                 q = market["question"]
                 price = market["market_yes_price"]
 
-                # GroupChat debate
-                debate_result = run_yes_no_debate(q, price)
+                # GroupChat debate (with real data context)
+                debate_ctx = data_feed.get_debate_context(q) + "\n\n" + data_feed.get_sentiment_context()
+                debate_result = run_yes_no_debate(q, price, real_data_context=debate_ctx)
 
-                # Sequential judgment
-                judgment = run_judgment(q, price, str(debate_result))
+                # Sequential judgment (with real research context)
+                research_ctx = data_feed.get_research_context()
+                judgment = run_judgment(q, price, str(debate_result), real_data_context=research_ctx)
 
                 # Parse and execute trade
                 decision = parse_trade_decision(str(judgment))
